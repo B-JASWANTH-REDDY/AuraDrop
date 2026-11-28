@@ -802,6 +802,23 @@ impl TransferService {
                 }
             };
 
+            self.emit_progress(TransferProgressPayload {
+                transfer_id: transfer_id.clone(),
+                file_name: file_name.clone(),
+                file_size,
+                bytes_transferred: file_size,
+                progress_percent: 100.0,
+                speed_mbps: 0.0,
+                eta_seconds: 0,
+                status: "verifying".to_string(),
+                is_incoming: false,
+                peer_name: peer_name.clone(),
+                error: None,
+                sas_code: None,
+                file_path: None,
+                is_first_contact: None,
+            }).await;
+
             let finalize_url = format!("http://{}:{}/api/auradrop/v1/finalize-upload", peer_ip, peer_port);
             let fin_res = upload_client
                 .post(&finalize_url)

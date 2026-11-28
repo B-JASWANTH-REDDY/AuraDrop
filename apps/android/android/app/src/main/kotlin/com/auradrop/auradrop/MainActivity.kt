@@ -3785,7 +3785,7 @@ class MainActivity : FlutterActivity() {
                             val finConn = (finUrl.openConnection() as HttpURLConnection).apply {
                                 requestMethod = "POST"
                                 connectTimeout = 10000
-                                readTimeout = 60000
+                                readTimeout = 1800000
                                 doOutput = true
                                 setRequestProperty("Authorization", "Bearer $token")
                                 setRequestProperty("x-token", token)
