@@ -1159,10 +1159,10 @@ async fn test_adversarial_suite() {
     let is_first = identity_mgr.check_peer_trust_status(peer_dev_id, original_pub).await.unwrap();
     assert!(!is_first, "Known peer should not be flagged as first contact");
 
-    // Attacker presents substituted identity key for same peer_id
+    // Peer presents rotated/different identity key for same peer_id: must flag re-verification (never silent auto-trust)
     let substituted_pub = "04bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    let attack_result = identity_mgr.check_peer_trust_status(peer_dev_id, substituted_pub).await;
-    assert!(attack_result.is_err(), "Public key substitution must be rejected as impersonation");
+    let reverify_required = identity_mgr.check_peer_trust_status(peer_dev_id, substituted_pub).await.unwrap();
+    assert!(reverify_required, "Rotated or substituted key must require interactive re-verification");
 
     // -----------------------------------------------------------------------------------------
     // Scenario 9: Deterministic cross-platform SAS vector verification (Matches Android)

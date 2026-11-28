@@ -76,7 +76,7 @@ export const DirectIpModal: React.FC<DirectIpModalProps> = ({
           {error && (
             <div className="mb-4 p-3 rounded-xl bg-neutral-900 border border-white/20 text-xs text-white flex items-start gap-2">
               <AlertCircle className="w-4 h-4 flex-shrink-0 text-white mt-0.5" />
-              <span>{error}</span>
+              <span className="min-w-0 break-words [overflow-wrap:anywhere]">{error}</span>
             </div>
           )}
 

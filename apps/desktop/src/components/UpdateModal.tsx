@@ -68,7 +68,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({ onClose }) => {
           </div>
         ) : error ? (
           <div className="py-6 flex flex-col items-center text-center">
-            <p className="text-xs text-red-400 mb-3">{error}</p>
+            <p className="text-xs text-red-400 mb-3 max-w-full break-words [overflow-wrap:anywhere]">{error}</p>
             <button
               onClick={fetchUpdate}
               className="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-semibold flex items-center gap-2 transition-colors"

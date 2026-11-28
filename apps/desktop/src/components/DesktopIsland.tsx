@@ -356,6 +356,7 @@ export const DesktopIsland: React.FC<{
       state.phase === 'transferring' ||
       state.phase === 'verifying' ||
       state.phase === 'completed' ||
+      state.phase === 'failed' ||
       state.phase === 'message';
     const targetW = isExpanded ? 460 : 280;
     const targetH = isExpanded ? 310 : 52;
@@ -1313,7 +1314,9 @@ export const DesktopIsland: React.FC<{
                     : `${fmtBytes(state.transferredBytes)} / ${fmtBytes(state.fileSizeBytes)} • ${pct}%`}
                 </span>
                 <span style={{ fontSize: 11.5, fontWeight: 700, color: '#FFFFFF' }}>
-                  {state.phase === 'verifying' ? '⏳ Verifying' : `⚡ ${fmtSpeed(state.speedBytesPerSec)}`}
+                  {state.phase === 'verifying'
+                    ? '⏳ Verifying'
+                    : `⚡ ${fmtSpeed(state.speedBytesPerSec)}${state.etaSeconds > 0 ? ` · ${fmtEta(state.etaSeconds)}` : ''}`}
                 </span>
               </div>
             </div>

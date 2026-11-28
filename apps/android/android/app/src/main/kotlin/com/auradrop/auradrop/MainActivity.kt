@@ -489,8 +489,8 @@ object AuraIdentityManager {
         val trustedPub = prefs.getString(peerId, null)
         if (trustedPub != null) {
             if (trustedPub != peerPubHex) {
-                Log.e("AuraIdentity", "Cryptographic identity mismatch! Peer $peerId presented $peerPubHex but previously trusted as $trustedPub")
-                return null // Mismatch / Attack
+                Log.w("AuraIdentity", "Peer $peerId public key rotated from $trustedPub to $peerPubHex — requiring re-verification")
+                return true // Require interactive Accept/Decline + SAS re-verification
             }
             return false // Already trusted, frictionless
         }
@@ -597,7 +597,10 @@ data class HttpUploadSession(
     val isFirstContact: Boolean = false,
     val senderIdentityPubHex: String = "",
     val resumeOffset: Long? = null,
-    val resumeChunkIndex: Long? = null
+    val resumeChunkIndex: Long? = null,
+    val partBytesReceived: java.util.concurrent.atomic.AtomicLong = java.util.concurrent.atomic.AtomicLong(0L),
+    val startTimeMs: Long = System.currentTimeMillis(),
+    val lastProgressEmitMs: java.util.concurrent.atomic.AtomicLong = java.util.concurrent.atomic.AtomicLong(0L)
 )
 
 object PeerRegistry {
@@ -2930,6 +2933,32 @@ class MainActivity : FlutterActivity() {
                                 }
                                 partWritten += pt.size
                                 chunkIndex++
+                                val totalRecv = sessionMeta.partBytesReceived.addAndGet(pt.size.toLong())
+                                val nowMs = System.currentTimeMillis()
+                                val prevMs = sessionMeta.lastProgressEmitMs.get()
+                                if (nowMs - prevMs >= 150L && sessionMeta.lastProgressEmitMs.compareAndSet(prevMs, nowMs)) {
+                                    val elapsedSec = Math.max(0.05, (nowMs - sessionMeta.startTimeMs) / 1000.0)
+                                    val speedBps = (totalRecv / elapsedSec).toLong()
+                                    val pct = if (sessionMeta.fileSize > 0) ((totalRecv * 100L) / sessionMeta.fileSize).toInt().coerceIn(0, 100) else 0
+                                    sendEvent("transferProgress", mapOf(
+                                        "transferId" to xferId,
+                                        "fileName" to sessionMeta.fileName,
+                                        "bytesTransferred" to totalRecv,
+                                        "totalBytes" to sessionMeta.fileSize,
+                                        "speedBytesPerSec" to speedBps,
+                                        "progress" to pct,
+                                        "isIncoming" to true
+                                    ))
+                                    AuraOverlayManager.getInstance(applicationContext).showOrUpdateTransferProgress(
+                                        transferId = xferId,
+                                        fileName = sessionMeta.fileName,
+                                        progressPercent = pct,
+                                        transferredBytes = totalRecv,
+                                        totalBytes = sessionMeta.fileSize,
+                                        speedBytesPerSec = speedBps,
+                                        isSending = false
+                                    )
+                                }
                             }
                         } else {
                             val rawBuf = ByteArray(2 * 1024 * 1024)
@@ -2942,6 +2971,32 @@ class MainActivity : FlutterActivity() {
                                     writePos += channel.write(bb, writePos)
                                 }
                                 partWritten += r
+                                val totalRecv = sessionMeta.partBytesReceived.addAndGet(r.toLong())
+                                val nowMs = System.currentTimeMillis()
+                                val prevMs = sessionMeta.lastProgressEmitMs.get()
+                                if (nowMs - prevMs >= 150L && sessionMeta.lastProgressEmitMs.compareAndSet(prevMs, nowMs)) {
+                                    val elapsedSec = Math.max(0.05, (nowMs - sessionMeta.startTimeMs) / 1000.0)
+                                    val speedBps = (totalRecv / elapsedSec).toLong()
+                                    val pct = if (sessionMeta.fileSize > 0) ((totalRecv * 100L) / sessionMeta.fileSize).toInt().coerceIn(0, 100) else 0
+                                    sendEvent("transferProgress", mapOf(
+                                        "transferId" to xferId,
+                                        "fileName" to sessionMeta.fileName,
+                                        "bytesTransferred" to totalRecv,
+                                        "totalBytes" to sessionMeta.fileSize,
+                                        "speedBytesPerSec" to speedBps,
+                                        "progress" to pct,
+                                        "isIncoming" to true
+                                    ))
+                                    AuraOverlayManager.getInstance(applicationContext).showOrUpdateTransferProgress(
+                                        transferId = xferId,
+                                        fileName = sessionMeta.fileName,
+                                        progressPercent = pct,
+                                        transferredBytes = totalRecv,
+                                        totalBytes = sessionMeta.fileSize,
+                                        speedBytesPerSec = speedBps,
+                                        isSending = false
+                                    )
+                                }
                             }
                         }
                     } finally {

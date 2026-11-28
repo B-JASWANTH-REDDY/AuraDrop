@@ -170,7 +170,7 @@ export const TransferModal: React.FC<TransferModalProps> = ({
         )}
 
         {isFailed && (
-          <div className="p-3 rounded-lg bg-neutral-900 border border-white/20 text-xs text-white mb-6">
+          <div className="p-3 rounded-lg bg-neutral-900 border border-white/20 text-xs text-white mb-6 break-words [overflow-wrap:anywhere] max-h-32 overflow-y-auto">
             {transfer.error || 'Connection timed out or transfer interrupted.'}
           </div>
         )}
