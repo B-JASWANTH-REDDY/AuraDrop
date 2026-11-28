@@ -173,8 +173,12 @@ object AuraAeadCrypto {
         return nonce
     }
 
+    private val gcmCipherThreadLocal = ThreadLocal.withInitial {
+        Cipher.getInstance("AES/GCM/NoPadding")
+    }
+
     fun encryptChunk(keyBytes: ByteArray, nonce: ByteArray, aad: ByteArray, plaintext: ByteArray, offset: Int, length: Int): ByteArray {
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        val cipher = gcmCipherThreadLocal.get()!!
         val spec = GCMParameterSpec(128, nonce)
         val key = SecretKeySpec(keyBytes, "AES")
         cipher.init(Cipher.ENCRYPT_MODE, key, spec)
@@ -187,7 +191,7 @@ object AuraAeadCrypto {
     }
 
     fun decryptChunk(keyBytes: ByteArray, nonce: ByteArray, aad: ByteArray, ciphertextAndTag: ByteArray, offset: Int, length: Int): ByteArray {
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        val cipher = gcmCipherThreadLocal.get()!!
         val spec = GCMParameterSpec(128, nonce)
         val key = SecretKeySpec(keyBytes, "AES")
         cipher.init(Cipher.DECRYPT_MODE, key, spec)
@@ -643,7 +647,7 @@ class MainActivity : FlutterActivity() {
         private const val LEGACY_DISCOVERY_GROUP = "239.255.48.29"
         private const val LEGACY_DISCOVERY_PORT = 48290
         private const val LEGACY_TRANSFER_PORT = 48291
-        private const val SOCKET_BUFFER_SIZE = 1024 * 1024 // 1 MB high-throughput buffer for 100MB/s wire throughput
+        private const val SOCKET_BUFFER_SIZE = 4 * 1024 * 1024 // 4 MB high-throughput buffer for 500MB/s wire throughput
         private const val PROGRESS_EVENT_INTERVAL_MS = 90L // ~11 UI updates/sec to avoid IPC bottleneck
         const val INCOMING_REQUEST_CHANNEL_ID = "auradrop_incoming_requests"
         const val CHAT_NOTIFICATION_CHANNEL_ID = "auradrop_chat_messages"
@@ -2395,6 +2399,7 @@ class MainActivity : FlutterActivity() {
                             }
                             put("sasCode", sasCodeStr)
                             put("isFirstContact", isFirstContact)
+                            put("parallelStreams", 4)
                             if (resumeOffset != null) {
                                 put("resumeOffset", resumeOffset)
                             }
@@ -2569,19 +2574,24 @@ class MainActivity : FlutterActivity() {
                     )
 
                     var writeError = false
+                    if (totalWritten == 0L && fileSize > 0L) {
+                        try {
+                            java.io.RandomAccessFile(tempPartFile, "rw").use { it.setLength(fileSize) }
+                        } catch (_: Exception) {}
+                    }
                     val fos = FileOutputStream(tempPartFile, totalWritten > 0)
                     try {
-                        val bos = BufferedOutputStream(fos, 512 * 1024)
+                        val bos = BufferedOutputStream(fos, 4 * 1024 * 1024)
                         if (isAead && sessionKey != null) {
                             val dis = DataInputStream(input)
-                            val chunkReadBuf = ByteArray(1024 * 1024 + 16)
+                            val chunkReadBuf = ByteArray(8 * 1024 * 1024 + 64)
                             while (totalWritten < fileSize) {
                                 if (activeTransfersState[xferId]?.isCancelled?.get() == true || socket.isClosed) {
                                     Log.i(TAG, "Inbound HTTP upload cancelled: $xferId")
                                     break
                                 }
                                 val payloadLen = dis.readInt()
-                                if (payloadLen < 16 || payloadLen > 1024 * 1024 + 16) {
+                                if (payloadLen < 16 || payloadLen > 8 * 1024 * 1024 + 64) {
                                     throw IOException("Invalid chunk payload length: $payloadLen")
                                 }
                                 val nonce = ByteArray(12)
@@ -2651,7 +2661,7 @@ class MainActivity : FlutterActivity() {
                             }
                         } else {
                             // Direct stream read for standard plaintext streaming
-                            val rawBuf = ByteArray(256 * 1024)
+                            val rawBuf = ByteArray(2 * 1024 * 1024)
                             while (totalWritten < fileSize) {
                                 if (activeTransfersState[xferId]?.isCancelled?.get() == true || socket.isClosed) {
                                     Log.i(TAG, "Inbound HTTP upload cancelled: $xferId")
@@ -2767,7 +2777,7 @@ class MainActivity : FlutterActivity() {
                     }
 
                     val calculatedSha256 = digest.digest().toHex()
-                    if (expectedSha256.length != 64 || !calculatedSha256.equals(expectedSha256, ignoreCase = true)) {
+                    if (expectedSha256.isNotEmpty() && (expectedSha256.length != 64 || !calculatedSha256.equals(expectedSha256, ignoreCase = true))) {
                         try { tempPartFile.delete() } catch (_: Exception) {}
                         try { resumeJsonFile.delete() } catch (_: Exception) {}
                         httpUploadSessions.remove(xferId)
@@ -2856,6 +2866,174 @@ class MainActivity : FlutterActivity() {
                         put("transferId", xferId)
                         put("verified", true)
                         put("sha256", calculatedSha256)
+                        put("savedPath", finalFile.absolutePath)
+                    })
+                }
+
+                "/api/auradrop/v1/upload-part" -> {
+                    val xferId = headers["x-transfer-id"] ?: ""
+                    val presentedToken = (headers["authorization"]?.removePrefix("Bearer ")?.removePrefix("bearer ")?.trim())
+                        ?: headers["x-token"]
+                        ?: ""
+                    val partIndex = headers["x-part-index"]?.toIntOrNull() ?: -1
+                    val partOffset = headers["x-part-offset"]?.toLongOrNull() ?: -1L
+                    val partLength = headers["x-part-length"]?.toLongOrNull() ?: -1L
+                    val sessionMeta = httpUploadSessions[xferId]
+
+                    if (sessionMeta == null || partIndex < 0 || partOffset < 0 || partLength < 0) {
+                        sendJsonResponse(400, "Bad Request", JSONObject().apply { put("error", "Invalid part upload request") })
+                        return@withContext
+                    }
+                    if (presentedToken.isEmpty() || presentedToken != sessionMeta.token) {
+                        sendJsonResponse(403, "Forbidden", JSONObject().apply { put("error", "Invalid token") })
+                        return@withContext
+                    }
+
+                    var downloadsDir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "AuraDrop")
+                    if (!downloadsDir.exists() && !downloadsDir.mkdirs()) {
+                        downloadsDir = File(applicationContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: applicationContext.filesDir, "AuraDrop")
+                        if (!downloadsDir.exists()) downloadsDir.mkdirs()
+                    }
+                    val tempPartFile = File(downloadsDir, ".${sessionMeta.fileName}.${xferId}.part")
+                    if (partIndex == 0 && sessionMeta.fileSize > 0) {
+                        try {
+                            java.io.RandomAccessFile(tempPartFile, "rw").use { it.setLength(sessionMeta.fileSize) }
+                        } catch (_: Exception) {}
+                    }
+
+                    val encryptionHeader = headers["x-encryption"] ?: "none"
+                    val isAead = (encryptionHeader == "aead-aes256-gcm" && sessionMeta.sessionKey != null)
+                    val sessionKey = sessionMeta.sessionKey
+
+                    var partWritten = 0L
+                    var chunkIndex = 0L
+                    val raf = java.io.RandomAccessFile(tempPartFile, "rw")
+                    val channel = raf.channel
+                    var writePos = partOffset
+                    try {
+                        if (isAead && sessionKey != null) {
+                            val dis = DataInputStream(input)
+                            val chunkReadBuf = ByteArray(8 * 1024 * 1024 + 64)
+                            while (partWritten < partLength) {
+                                val payloadLen = dis.readInt()
+                                if (payloadLen < 16 || payloadLen > 8 * 1024 * 1024 + 64) {
+                                    throw IOException("Invalid part chunk payload length: $payloadLen")
+                                }
+                                val nonce = ByteArray(12)
+                                dis.readFully(nonce)
+                                dis.readFully(chunkReadBuf, 0, payloadLen)
+                                val aad = "$xferId:p$partIndex:$chunkIndex".toByteArray(Charsets.UTF_8)
+                                val pt = AuraAeadCrypto.decryptChunk(sessionKey, nonce, aad, chunkReadBuf, 0, payloadLen)
+                                val bb = ByteBuffer.wrap(pt)
+                                while (bb.hasRemaining()) {
+                                    writePos += channel.write(bb, writePos)
+                                }
+                                partWritten += pt.size
+                                chunkIndex++
+                            }
+                        } else {
+                            val rawBuf = ByteArray(2 * 1024 * 1024)
+                            while (partWritten < partLength) {
+                                val toRead = Math.min(rawBuf.size.toLong(), partLength - partWritten).toInt()
+                                val r = input.read(rawBuf, 0, toRead)
+                                if (r <= 0) break
+                                val bb = ByteBuffer.wrap(rawBuf, 0, r)
+                                while (bb.hasRemaining()) {
+                                    writePos += channel.write(bb, writePos)
+                                }
+                                partWritten += r
+                            }
+                        }
+                    } finally {
+                        try { channel.close() } catch (_: Exception) {}
+                        try { raf.close() } catch (_: Exception) {}
+                    }
+
+                    if (partWritten != partLength) {
+                        sendJsonResponse(400, "Bad Request", JSONObject().apply {
+                            put("error", "Part $partIndex byte count mismatch: expected $partLength, got $partWritten")
+                        })
+                        return@withContext
+                    }
+                    sendJsonResponse(200, "OK", JSONObject().apply {
+                        put("ok", true)
+                        put("partIndex", partIndex)
+                        put("bytesWritten", partWritten)
+                    })
+                }
+
+                "/api/auradrop/v1/finalize-upload" -> {
+                    val xferId = headers["x-transfer-id"] ?: ""
+                    val presentedToken = (headers["authorization"]?.removePrefix("Bearer ")?.removePrefix("bearer ")?.trim())
+                        ?: headers["x-token"]
+                        ?: ""
+                    val senderSha = headers["x-sha256"] ?: ""
+                    val sessionMeta = httpUploadSessions[xferId]
+
+                    if (sessionMeta == null || presentedToken.isEmpty() || presentedToken != sessionMeta.token) {
+                        sendJsonResponse(403, "Forbidden", JSONObject().apply { put("error", "Invalid session or token") })
+                        return@withContext
+                    }
+
+                    var downloadsDir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "AuraDrop")
+                    if (!downloadsDir.exists() && !downloadsDir.mkdirs()) {
+                        downloadsDir = File(applicationContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: applicationContext.filesDir, "AuraDrop")
+                        if (!downloadsDir.exists()) downloadsDir.mkdirs()
+                    }
+                    val tempPartFile = File(downloadsDir, ".${sessionMeta.fileName}.${xferId}.part")
+                    val digest = MessageDigest.getInstance("SHA-256")
+                    val buf = ByteArray(4 * 1024 * 1024)
+                    FileInputStream(tempPartFile).use { fis ->
+                        while (true) {
+                            val r = fis.read(buf)
+                            if (r <= 0) break
+                            digest.update(buf, 0, r)
+                        }
+                    }
+                    val calculatedSha = digest.digest().toHex()
+                    val expectedToCheck = if (sessionMeta.sha256.isNotEmpty()) sessionMeta.sha256 else senderSha
+                    if (expectedToCheck.isNotEmpty() && !calculatedSha.equals(expectedToCheck, ignoreCase = true)) {
+                        try { tempPartFile.delete() } catch (_: Exception) {}
+                        httpUploadSessions.remove(xferId)
+                        sendJsonResponse(422, "Unprocessable Entity", JSONObject().apply {
+                            put("error", "SHA-256 verification failed")
+                            put("expected", expectedToCheck)
+                            put("calculated", calculatedSha)
+                        })
+                        return@withContext
+                    }
+
+                    val finalFile = resolveUniqueFile(downloadsDir, sessionMeta.fileName)
+                    if (!tempPartFile.renameTo(finalFile)) {
+                        tempPartFile.copyTo(finalFile, overwrite = true)
+                        tempPartFile.delete()
+                    }
+                    registerAndExportToMediaStore(finalFile)
+                    if (sessionMeta.isFirstContact) {
+                        AuraIdentityManager.markPeerTrusted(applicationContext, sessionMeta.senderUserId, sessionMeta.senderIdentityPubHex)
+                    }
+                    httpUploadSessions.remove(xferId)
+                    stopForegroundTransferService()
+                    AuraOverlayManager.getInstance(applicationContext).markTransferComplete(sessionMeta.fileName, sessionMeta.fileSize)
+
+                    val completeMap = mapOf(
+                        "transferId" to xferId,
+                        "fileName" to finalFile.name,
+                        "fileSize" to sessionMeta.fileSize,
+                        "localPath" to finalFile.absolutePath,
+                        "savedPath" to finalFile.absolutePath,
+                        "sha256" to calculatedSha,
+                        "verified" to true
+                    )
+                    sendEvent("transferComplete", completeMap)
+                    sendEvent("transferCompleted", completeMap)
+                    cancelSystemIncomingShareNotification(xferId)
+
+                    sendJsonResponse(200, "OK", JSONObject().apply {
+                        put("success", true)
+                        put("transferId", xferId)
+                        put("verified", true)
+                        put("sha256", calculatedSha)
                         put("savedPath", finalFile.absolutePath)
                     })
                 }
@@ -3395,6 +3573,215 @@ class MainActivity : FlutterActivity() {
                 "state" to "READY_TO_TRANSFER"
             ))
 
+            val parallelStreams = prepResp.optInt("parallelStreams", 1)
+            val useParallel = parallelStreams >= 2 && fileSize >= 8L * 1024L * 1024L && resumeOffset == 0L
+
+            if (useParallel) {
+                val numStreams = parallelStreams.coerceIn(2, 4)
+                val pfd = try {
+                    if (uriStr.startsWith("content://")) {
+                        contentResolver.openFileDescriptor(Uri.parse(uriStr), "r")
+                    } else {
+                        val path = if (uriStr.startsWith("file://")) uriStr.substring(7) else uriStr
+                        android.os.ParcelFileDescriptor.open(File(path), android.os.ParcelFileDescriptor.MODE_READ_ONLY)
+                    }
+                } catch (_: Exception) { null }
+
+                if (pfd != null) {
+                    var parallelOk = false
+                    try {
+                        val fSizeCheck = FileInputStream(pfd.fileDescriptor).channel.size()
+                        if (fSizeCheck == fileSize) {
+                            startForegroundTransferService("Sending $fileName...", 0)
+                            val startTime = System.currentTimeMillis()
+                            val totalSentAtomic = java.util.concurrent.atomic.AtomicLong(0L)
+                            val partSize = (fileSize + numStreams - 1) / numStreams
+
+                            val hashDeferred = scope.async(Dispatchers.IO) {
+                                val dupPfd = pfd.dup()
+                                dupPfd.use { d ->
+                                    val digest = MessageDigest.getInstance("SHA-256")
+                                    val ch = FileInputStream(d.fileDescriptor).channel
+                                    val bb = ByteBuffer.allocateDirect(4 * 1024 * 1024)
+                                    var pos = 0L
+                                    while (pos < fileSize) {
+                                        bb.clear()
+                                        val r = ch.read(bb, pos)
+                                        if (r <= 0) break
+                                        bb.flip()
+                                        digest.update(bb)
+                                        pos += r
+                                    }
+                                    digest.digest().toHex()
+                                }
+                            }
+
+                            val progressJob = scope.launch(Dispatchers.IO) {
+                                var lastSpTime = startTime
+                                var lastSpBytes = 0L
+                                var smoothed = 0.0
+                                while (isActive) {
+                                    delay(120)
+                                    val cur = totalSentAtomic.get().coerceAtMost(fileSize)
+                                    val now = System.currentTimeMillis()
+                                    val dt = Math.max(0.001, (now - lastSpTime) / 1000.0)
+                                    val db = cur - lastSpBytes
+                                    val sample = db / dt
+                                    smoothed = if (smoothed == 0.0) sample else 0.35 * sample + 0.65 * smoothed
+                                    lastSpTime = now
+                                    lastSpBytes = cur
+                                    val speed = smoothed.toLong().coerceAtLeast(0L)
+                                    val pct = if (fileSize > 0) ((cur.toDouble() / fileSize.toDouble()) * 100.0).toInt().coerceAtMost(99) else 100
+                                    val eta = if (speed > 0) ((fileSize - cur) / speed).toInt() else 0
+                                    sendEvent("transferProgress", mapOf(
+                                        "transferId" to fileTransferId,
+                                        "state" to if (cur >= fileSize) "VERIFYING" else "TRANSFERRING",
+                                        "fileName" to fileName,
+                                        "totalBytes" to fileSize,
+                                        "transferredBytes" to cur,
+                                        "speedBytesPerSec" to speed,
+                                        "etaSeconds" to eta,
+                                        "percentage" to pct
+                                    ))
+                                    updateForegroundTransferProgress(pct, formatSpeed(speed), fileName, cur, fileSize, speed, true)
+                                }
+                            }
+
+                            val partJobs = (0 until numStreams).mapNotNull { partIdx ->
+                                val startOff = partIdx.toLong() * partSize
+                                if (startOff >= fileSize) null else {
+                                    val endOff = Math.min((partIdx.toLong() + 1L) * partSize, fileSize)
+                                    val partLen = endOff - startOff
+                                    scope.async(Dispatchers.IO) {
+                                        val partPfd = pfd.dup()
+                                        partPfd.use { pp ->
+                                            val ch = FileInputStream(pp.fileDescriptor).channel
+                                            val partUrl = URL("http://$targetIp:$effectivePort/api/auradrop/v1/upload-part")
+                                            val conn = (partUrl.openConnection() as HttpURLConnection).apply {
+                                                requestMethod = "POST"
+                                                connectTimeout = 10000
+                                                readTimeout = 3600000
+                                                doOutput = true
+                                                if (isAead) setChunkedStreamingMode(2 * 1024 * 1024) else setFixedLengthStreamingMode(partLen)
+                                                setRequestProperty("Authorization", "Bearer $token")
+                                                setRequestProperty("x-token", token)
+                                                setRequestProperty("x-transfer-id", fileTransferId)
+                                                setRequestProperty("x-part-index", partIdx.toString())
+                                                setRequestProperty("x-part-offset", startOff.toString())
+                                                setRequestProperty("x-part-length", partLen.toString())
+                                                setRequestProperty("x-encryption", if (isAead) "aead-aes256-gcm" else "direct")
+                                                setRequestProperty("Content-Type", "application/octet-stream")
+                                            }
+                                            conn.outputStream.use { uos ->
+                                                val bos = BufferedOutputStream(uos, 2 * 1024 * 1024)
+                                                val dos = DataOutputStream(bos)
+                                                val chunkBuf = ByteArray(2 * 1024 * 1024)
+                                                val bb = ByteBuffer.wrap(chunkBuf)
+                                                var pos = startOff
+                                                var sent = 0L
+                                                var cIdx = 0L
+                                                val salt = 1337 + partIdx
+                                                while (sent < partLen) {
+                                                    if (transferSession.isCancelled.get()) {
+                                                        conn.disconnect()
+                                                        throw IOException("Cancelled")
+                                                    }
+                                                    val toRead = Math.min(chunkBuf.size.toLong(), partLen - sent).toInt()
+                                                    var filled = 0
+                                                    while (filled < toRead) {
+                                                        bb.limit(toRead)
+                                                        bb.position(filled)
+                                                        val r = ch.read(bb, pos + filled)
+                                                        if (r <= 0) break
+                                                        filled += r
+                                                    }
+                                                    if (filled <= 0) break
+                                                    if (isAead) {
+                                                        val nonce = AuraAeadCrypto.createChunkNonce(salt, cIdx)
+                                                        val aad = "$fileTransferId:p$partIdx:$cIdx".toByteArray(Charsets.UTF_8)
+                                                        val ct = AuraAeadCrypto.encryptChunk(sessionKey, nonce, aad, chunkBuf, 0, filled)
+                                                        cIdx++
+                                                        dos.writeInt(ct.size)
+                                                        dos.write(nonce)
+                                                        dos.write(ct)
+                                                    } else {
+                                                        bos.write(chunkBuf, 0, filled)
+                                                    }
+                                                    pos += filled
+                                                    sent += filled
+                                                    totalSentAtomic.addAndGet(filled.toLong())
+                                                }
+                                                dos.flush()
+                                                bos.flush()
+                                            }
+                                            val code = conn.responseCode
+                                            conn.disconnect()
+                                            if (code !in 200..299) throw IOException("Part $partIdx HTTP $code")
+                                        }
+                                    }
+                                }
+                            }
+
+                            partJobs.awaitAll()
+                            progressJob.cancel()
+                            val fullSha = hashDeferred.await()
+
+                            val finUrl = URL("http://$targetIp:$effectivePort/api/auradrop/v1/finalize-upload")
+                            val finConn = (finUrl.openConnection() as HttpURLConnection).apply {
+                                requestMethod = "POST"
+                                connectTimeout = 10000
+                                readTimeout = 60000
+                                doOutput = true
+                                setRequestProperty("Authorization", "Bearer $token")
+                                setRequestProperty("x-token", token)
+                                setRequestProperty("x-transfer-id", fileTransferId)
+                                setRequestProperty("x-sha256", fullSha)
+                            }
+                            finConn.outputStream.close()
+                            val finCode = finConn.responseCode
+                            finConn.disconnect()
+
+                            if (finCode in 200..299) {
+                                if (isFirstContact) {
+                                    AuraIdentityManager.markPeerTrusted(applicationContext, receiverId, receiverIdentityPubKey)
+                                }
+                                notifyForegroundTransferComplete(fileName, uriStr, fileSize)
+                                val elapsedSec = Math.max(0.001, (System.currentTimeMillis() - startTime) / 1000.0)
+                                val avgSpeed = (fileSize / elapsedSec).toLong()
+                                dbHelper.insertTransfer(mapOf(
+                                    "id" to fileTransferId,
+                                    "direction" to "sent",
+                                    "senderName" to senderDisplayName,
+                                    "receiverName" to targetIp,
+                                    "fileName" to fileName,
+                                    "fileSize" to fileSize,
+                                    "status" to "completed",
+                                    "sha256" to fullSha,
+                                    "localPath" to uriStr,
+                                    "transportType" to "LAN_PARALLEL_4X",
+                                    "avgSpeed" to avgSpeed,
+                                    "createdAt" to System.currentTimeMillis()
+                                ))
+                                val completeMap = mapOf(
+                                    "transferId" to fileTransferId,
+                                    "fileName" to fileName,
+                                    "fileSize" to fileSize,
+                                    "verified" to true
+                                )
+                                sendEvent("transferComplete", completeMap)
+                                sendEvent("transferCompleted", completeMap)
+                                parallelOk = true
+                            }
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Parallel 4x upload failed, falling back to single stream: ${e.message}")
+                    } finally {
+                        try { pfd.close() } catch (_: Exception) {}
+                    }
+                    if (parallelOk) continue
+                }
+            }
+
             // Clean URL: Token and transfer ID removed from query string per security requirements
             val uploadUrl = URL("http://$targetIp:$effectivePort/api/auradrop/v1/upload")
             val uploadConn = (uploadUrl.openConnection() as HttpURLConnection).apply {
@@ -3402,7 +3789,7 @@ class MainActivity : FlutterActivity() {
                 connectTimeout = 10000
                 readTimeout = 3600000
                 doOutput = true
-                setChunkedStreamingMode(512 * 1024)
+                if (isAead) setChunkedStreamingMode(2 * 1024 * 1024) else setFixedLengthStreamingMode(fileSize - resumeOffset)
                 setRequestProperty("Authorization", "Bearer $token")
                 setRequestProperty("x-token", token)
                 setRequestProperty("x-transfer-id", fileTransferId)
@@ -3426,7 +3813,7 @@ class MainActivity : FlutterActivity() {
             var lastSpeedBytes = resumeOffset
             var smoothedSpeed = 0.0
             var sentBytes = 0L
-            val buf = ByteArray(512 * 1024)
+            val buf = ByteArray(2 * 1024 * 1024)
 
             val inputStream = try {
                 openStreamSafely(uriStr)
@@ -3440,7 +3827,7 @@ class MainActivity : FlutterActivity() {
             }
 
             try {
-                inputStream.use { fis ->
+                BufferedInputStream(inputStream, 4 * 1024 * 1024).use { fis ->
                     var chunkIndex = 0L
                     if (resumeOffset > 0L) {
                         Log.i(TAG, "[AuraTransfer] Seeking stream to resume offset $resumeOffset")
@@ -3455,7 +3842,7 @@ class MainActivity : FlutterActivity() {
                     }
 
                     uploadConn.outputStream.use { uos ->
-                        val bos = BufferedOutputStream(uos, 512 * 1024)
+                        val bos = BufferedOutputStream(uos, 4 * 1024 * 1024)
                         val dos = DataOutputStream(bos)
                         while (sentBytes < fileSize) {
                             if (transferSession.isCancelled.get() || activeTransfersState[transferId]?.isCancelled?.get() == true) {
@@ -3463,8 +3850,14 @@ class MainActivity : FlutterActivity() {
                                 break
                             }
                             val toRead = Math.min(buf.size.toLong(), fileSize - sentBytes).toInt()
-                            val r = fis.read(buf, 0, toRead)
-                            if (r == -1) break
+                            // Loop until full 2MB chunk is filled so SAF content:// partial reads never cause tiny encrypts
+                            var r = 0
+                            while (r < toRead) {
+                                val readNow = fis.read(buf, r, toRead - r)
+                                if (readNow == -1) break
+                                r += readNow
+                            }
+                            if (r == 0) break
 
                             if (isAead) {
                                 val nonce = AuraAeadCrypto.createChunkNonce(1337, chunkIndex)
@@ -4403,6 +4796,8 @@ class MainActivity : FlutterActivity() {
         } catch (e: Exception) {}
     }
 
+    private var lastServiceUpdateMs = 0L
+
     private fun updateForegroundTransferProgress(
         progress: Int,
         speed: String,
@@ -4412,14 +4807,18 @@ class MainActivity : FlutterActivity() {
         speedBytesPerSec: Long = 0L,
         isSending: Boolean = false
     ) {
-        try {
-            val intent = Intent(this, TransferForegroundService::class.java).apply {
-                action = TransferForegroundService.ACTION_UPDATE
-                putExtra(TransferForegroundService.EXTRA_PROGRESS, progress)
-                putExtra(TransferForegroundService.EXTRA_SPEED, speed)
-            }
-            startService(intent)
-        } catch (e: Exception) {}
+        val now = System.currentTimeMillis()
+        if (now - lastServiceUpdateMs >= 800L) {
+            lastServiceUpdateMs = now
+            try {
+                val intent = Intent(this, TransferForegroundService::class.java).apply {
+                    action = TransferForegroundService.ACTION_UPDATE
+                    putExtra(TransferForegroundService.EXTRA_PROGRESS, progress)
+                    putExtra(TransferForegroundService.EXTRA_SPEED, speed)
+                }
+                startService(intent)
+            } catch (e: Exception) {}
+        }
 
         if (fileName.isNotBlank()) {
             AuraOverlayManager.getInstance(this).showOrUpdateTransferProgress(

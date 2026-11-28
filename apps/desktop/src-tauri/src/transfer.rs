@@ -132,6 +132,7 @@ pub struct SessionMetadata {
     pub session_key: [u8; 32],
     pub resume_offset: Option<u64>,
     pub resume_chunk_index: Option<u64>,
+    pub part_bytes_received: Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[derive(Clone)]
@@ -198,6 +199,11 @@ impl TransferService {
                     "/api/auradrop/v1/upload",
                     post(handle_upload).layer(DefaultBodyLimit::max(50 * 1024 * 1024 * 1024)), // 50GB max
                 )
+                .route(
+                    "/api/auradrop/v1/upload-part",
+                    post(handle_upload_part).layer(DefaultBodyLimit::max(50 * 1024 * 1024 * 1024)),
+                )
+                .route("/api/auradrop/v1/finalize-upload", post(handle_finalize_upload))
                 .route("/api/auradrop/v1/chat", post(handle_chat))
                 .layer(CorsLayer::permissive())
                 .with_state(service);
@@ -212,9 +218,9 @@ impl TransferService {
                 socket.set_reuse_address(true)?;
                 #[cfg(not(windows))]
                 let _ = socket.set_reuse_port(true);
-                // Tune TCP socket buffers to 2 MiB for Gigabit LAN and Wi-Fi 6 saturation
-                let _ = socket.set_send_buffer_size(2 * 1024 * 1024);
-                let _ = socket.set_recv_buffer_size(2 * 1024 * 1024);
+                // Tune TCP socket buffers to 8 MiB for maximum Gigabit / Wi-Fi 6 / Loopback saturation
+                let _ = socket.set_send_buffer_size(8 * 1024 * 1024);
+                let _ = socket.set_recv_buffer_size(8 * 1024 * 1024);
                 let _ = socket.set_nodelay(true);
                 socket.set_nonblocking(true)?;
                 let addr: std::net::SocketAddr = format!("0.0.0.0:{}", TRANSFER_PORT).parse()?;
@@ -586,7 +592,267 @@ impl TransferService {
             }
         });
 
-        let mut req_builder = client
+        let upload_client = Client::builder()
+            .tcp_nodelay(true)
+            .tcp_keepalive(Some(std::time::Duration::from_secs(15)))
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .pool_max_idle_per_host(8)
+            .build()
+            .unwrap_or_default();
+
+        // Check if recipient supports Multi-Stream Parallel Turbo Transfer (>= 8 MiB, no resume offset)
+        let parallel_count = prep_data.parallel_streams.unwrap_or(1) as usize;
+        if parallel_count >= 2 && file_size >= 8 * 1024 * 1024 && initial_transferred == 0 {
+            let num_streams = parallel_count.clamp(2, 4);
+            crate::log_debug(&format!(
+                "[AuraTransfer] Launching {}-Stream Parallel Turbo Upload for {} ({} bytes)",
+                num_streams, file_name, file_size
+            ));
+
+            // Compute full-file SHA-256 concurrently on a blocking thread with an 8 MiB buffer
+            let hash_path = path.clone();
+            let hash_task = tokio::task::spawn_blocking(move || -> Result<String, String> {
+                let mut f = File::open(&hash_path).map_err(|e| e.to_string())?;
+                let mut hasher = Sha256::new();
+                let mut buf = vec![0u8; 8 * 1024 * 1024];
+                loop {
+                    let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+                    if n == 0 { break; }
+                    hasher.update(&buf[..n]);
+                }
+                Ok(hex::encode(hasher.finalize()))
+            });
+
+            let total_sent = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let part_size = (file_size + (num_streams as u64) - 1) / (num_streams as u64);
+
+            // Spawn progress reporter task
+            let progress_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let p_done = progress_done.clone();
+            let p_sent = total_sent.clone();
+            let p_self = self.clone();
+            let p_tid = transfer_id.clone();
+            let p_fnm = file_name.clone();
+            let p_pnm = peer_name.clone();
+            let p_fp = file_path_str.clone();
+            let progress_handle = tokio::spawn(async move {
+                let mut last_speed_time = Instant::now();
+                let mut last_speed_bytes = 0u64;
+                let mut smoothed_speed = 0.0f64;
+                while !p_done.load(std::sync::atomic::Ordering::Relaxed) {
+                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                    let cur = p_sent.load(std::sync::atomic::Ordering::Relaxed);
+                    let dt = last_speed_time.elapsed().as_secs_f64().max(0.001);
+                    let db = cur.saturating_sub(last_speed_bytes);
+                    let sample = (db as f64 / (1024.0 * 1024.0)) / dt;
+                    smoothed_speed = if smoothed_speed == 0.0 { sample } else { 0.35 * sample + 0.65 * smoothed_speed };
+                    last_speed_time = Instant::now();
+                    last_speed_bytes = cur;
+                    let speed = smoothed_speed.max(0.0);
+                    let rem = file_size.saturating_sub(cur);
+                    let eta = if speed > 0.0 { ((rem as f64 / (1024.0 * 1024.0)) / speed).ceil() as u64 } else { 0 };
+                    let pct = if cur >= file_size { 99.9 } else { (cur as f64 / file_size as f64) * 100.0 };
+                    p_self.emit_progress(TransferProgressPayload {
+                        transfer_id: p_tid.clone(),
+                        file_name: p_fnm.clone(),
+                        file_size,
+                        bytes_transferred: cur,
+                        progress_percent: pct,
+                        speed_mbps: speed,
+                        eta_seconds: eta,
+                        is_incoming: false,
+                        status: if cur >= file_size { "verifying".to_string() } else { "transferring".to_string() },
+                        peer_name: p_pnm.clone(),
+                        error: None,
+                        file_path: Some(p_fp.clone()),
+                        sas_code: None,
+                        is_first_contact: None,
+                    }).await;
+                }
+            });
+
+            let mut part_handles = Vec::with_capacity(num_streams);
+            let part_url = format!("http://{}:{}/api/auradrop/v1/upload-part", peer_ip, peer_port);
+
+            for part_idx in 0..num_streams {
+                let start_off = (part_idx as u64) * part_size;
+                if start_off >= file_size { break; }
+                let end_off = ((part_idx as u64 + 1) * part_size).min(file_size);
+                let part_len = end_off - start_off;
+
+                let p_client = upload_client.clone();
+                let p_url = part_url.clone();
+                let p_path = path.clone();
+                let p_token = prep_data.one_time_token.clone();
+                let p_tid = transfer_id.clone();
+                let p_my_id = my_id.clone();
+                let p_sent = total_sent.clone();
+
+                part_handles.push(tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+                    let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(4);
+
+                    let r_tid = p_tid.clone();
+                    let reader_task = tokio::spawn(async move {
+                        let mut f = match tokio::fs::File::open(&p_path).await {
+                            Ok(f) => f,
+                            Err(e) => { let _ = tx.send(Err(e)).await; return; }
+                        };
+                        if let Err(e) = f.seek(std::io::SeekFrom::Start(start_off)).await {
+                            let _ = tx.send(Err(e)).await;
+                            return;
+                        }
+                        let mut remaining = part_len;
+                        let mut chunk_idx = 0u64;
+                        let mut buf = vec![0u8; 4 * 1024 * 1024];
+                        let salt = 1337u32 + (part_idx as u32);
+                        while remaining > 0 {
+                            let to_read = (remaining as usize).min(buf.len());
+                            let mut filled = 0;
+                            while filled < to_read {
+                                match f.read(&mut buf[filled..to_read]).await {
+                                    Ok(0) => break,
+                                    Ok(n) => filled += n,
+                                    Err(e) => { let _ = tx.send(Err(e)).await; return; }
+                                }
+                            }
+                            if filled == 0 { break; }
+                            remaining -= filled as u64;
+                            p_sent.fetch_add(filled as u64, std::sync::atomic::Ordering::Relaxed);
+
+                            let payload = if is_aead {
+                                let nonce = crate::crypto::create_chunk_nonce(salt, chunk_idx);
+                                let aad = format!("{}:p{}:{}", r_tid, part_idx, chunk_idx);
+                                chunk_idx += 1;
+                                match crate::crypto::encrypt_chunk(&session_key, &nonce, aad.as_bytes(), &buf[..filled]) {
+                                    Ok(ct) => {
+                                        let mut frame = Vec::with_capacity(4 + 12 + ct.len());
+                                        frame.extend_from_slice(&(ct.len() as u32).to_be_bytes());
+                                        frame.extend_from_slice(&nonce);
+                                        frame.extend_from_slice(&ct);
+                                        Ok(bytes::Bytes::from(frame))
+                                    }
+                                    Err(e) => Err(std::io::Error::new(std::io::ErrorKind::Other, e)),
+                                }
+                            } else {
+                                Ok(bytes::Bytes::copy_from_slice(&buf[..filled]))
+                            };
+                            if tx.send(payload).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+
+                    let body_stream = futures_util::stream::unfold(rx, |mut rx| async move {
+                        rx.recv().await.map(|item| (item, rx))
+                    });
+                    let resp = p_client
+                        .post(&p_url)
+                        .header("expect", "")
+                        .header("authorization", format!("Bearer {}", p_token))
+                        .header("x-token", &p_token)
+                        .header("x-transfer-id", &p_tid)
+                        .header("x-sender-id", &p_my_id)
+                        .header("x-part-index", part_idx.to_string())
+                        .header("x-part-offset", start_off.to_string())
+                        .header("x-part-length", part_len.to_string())
+                        .header("x-encryption", if is_aead { "aead-aes256-gcm" } else { "none" })
+                        .body(reqwest::Body::wrap_stream(body_stream))
+                        .send()
+                        .await
+                        .map_err(|e| format!("Part {} upload failed: {}", part_idx, e))?;
+
+                    let _ = reader_task.await;
+                    if !resp.status().is_success() {
+                        let status = resp.status();
+                        let txt = resp.text().await.unwrap_or_default();
+                        return Err(format!("Part {} rejected (HTTP {}): {}", part_idx, status, txt));
+                    }
+                    Ok::<(), String>(())
+                }));
+            }
+
+            let mut part_err: Option<String> = None;
+            for h in part_handles {
+                match h.await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => { part_err = Some(e); break; }
+                    Err(e) => { part_err = Some(format!("Part task panicked: {}", e)); break; }
+                }
+            }
+
+            progress_done.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = progress_handle.await;
+
+            if let Some(err) = part_err {
+                self.emit_error(&transfer_id, &file_name, file_size, &peer_name, false, &err).await;
+                return Err(err);
+            }
+
+            let computed_sha = match hash_task.await {
+                Ok(Ok(h)) => h,
+                Ok(Err(e)) => {
+                    self.emit_error(&transfer_id, &file_name, file_size, &peer_name, false, &e).await;
+                    return Err(e);
+                }
+                Err(e) => {
+                    let err = format!("Hash task failed: {}", e);
+                    self.emit_error(&transfer_id, &file_name, file_size, &peer_name, false, &err).await;
+                    return Err(err);
+                }
+            };
+
+            let finalize_url = format!("http://{}:{}/api/auradrop/v1/finalize-upload", peer_ip, peer_port);
+            let fin_res = upload_client
+                .post(&finalize_url)
+                .header("authorization", format!("Bearer {}", prep_data.one_time_token))
+                .header("x-token", &prep_data.one_time_token)
+                .header("x-transfer-id", &transfer_id)
+                .header("x-sha256", &computed_sha)
+                .send()
+                .await
+                .map_err(|e| format!("Finalize request failed: {}", e))?;
+
+            if !fin_res.status().is_success() {
+                let err = format!("Finalize failed: HTTP {}", fin_res.status());
+                self.emit_error(&transfer_id, &file_name, file_size, &peer_name, false, &err).await;
+                return Err(err);
+            }
+
+            let receipt_text = fin_res.text().await.unwrap_or_default();
+            let receipt: serde_json::Value = serde_json::from_str(&receipt_text).unwrap_or(json!({}));
+            let receipt_verified = receipt["verified"].as_bool().unwrap_or(false)
+                || receipt["sha256Verified"].as_bool().unwrap_or(false);
+            let receipt_sha = receipt["sha256"].as_str().unwrap_or("");
+            if !receipt_verified || (!receipt_sha.is_empty() && !receipt_sha.eq_ignore_ascii_case(&computed_sha)) {
+                let err = format!("Receiver verification failed: {}", receipt_text);
+                self.emit_error(&transfer_id, &file_name, file_size, &peer_name, false, &err).await;
+                return Err(err);
+            }
+
+            self.emit_progress(TransferProgressPayload {
+                transfer_id: transfer_id.clone(),
+                file_name: file_name.clone(),
+                file_size,
+                bytes_transferred: file_size,
+                progress_percent: 100.0,
+                speed_mbps: 0.0,
+                eta_seconds: 0,
+                is_incoming: false,
+                status: "completed".to_string(),
+                peer_name: peer_name.clone(),
+                error: None,
+                file_path: Some(file_path_str.clone()),
+                sas_code: None,
+                is_first_contact: None,
+            })
+            .await;
+
+            return Ok(());
+        }
+
+        // Single-stream fallback (files < 8 MiB or older single-stream receivers)
+        let mut fallback_req = upload_client
             .post(&upload_url)
             .header("expect", "")
             .header("authorization", format!("Bearer {}", prep_data.one_time_token))
@@ -599,18 +865,17 @@ impl TransferService {
             .header("x-sha256", &precomputed_sha);
 
         if initial_transferred > 0 {
-            req_builder = req_builder
+            fallback_req = fallback_req
                 .header("x-resume-offset", initial_transferred.to_string())
                 .header("x-chunk-index", initial_chunk_counter.to_string());
         }
-
         if is_aead {
-            req_builder = req_builder.header("x-encryption", "aead-aes256-gcm");
+            fallback_req = fallback_req.header("x-encryption", "aead-aes256-gcm");
         } else {
-            req_builder = req_builder.header("x-encryption", "none");
+            fallback_req = fallback_req.header("x-encryption", "none");
         }
 
-        let res = match req_builder
+        let res = match fallback_req
             .body(reqwest::Body::wrap_stream(reader_stream))
             .send()
             .await
@@ -1200,6 +1465,7 @@ async fn handle_prepare_upload(
         session_key,
         resume_offset,
         resume_chunk_index,
+        part_bytes_received: Arc::new(std::sync::atomic::AtomicU64::new(0)),
     };
 
     service
@@ -1240,6 +1506,7 @@ async fn handle_prepare_upload(
         cert_fingerprint: None,
         resume_offset,
         resume_chunk_index,
+        parallel_streams: Some(4),
     }))
 }
 
@@ -1772,6 +2039,266 @@ async fn handle_upload(
             is_first_contact: None,
         })
         .await;
+
+    Ok(Json(json!({
+        "success": true,
+        "transferId": transfer_id,
+        "verified": true,
+        "sha256Verified": true,
+        "sha256": calculated_hash,
+        "savedPath": final_dest.to_string_lossy()
+    })))
+}
+
+async fn handle_upload_part(
+    State(service): State<TransferService>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let transfer_id = headers
+        .get("x-transfer-id")
+        .and_then(|h| h.to_str().ok())
+        .map(|s| s.to_string())
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, Json(json!({"error": "Missing x-transfer-id"}))))?;
+
+    let presented_token = headers
+        .get("authorization")
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+        .or_else(|| headers.get("x-token").and_then(|h| h.to_str().ok()))
+        .unwrap_or("")
+        .to_string();
+
+    let part_index: usize = headers
+        .get("x-part-index")
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, Json(json!({"error": "Missing x-part-index"}))))?;
+
+    let part_offset: u64 = headers
+        .get("x-part-offset")
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, Json(json!({"error": "Missing x-part-offset"}))))?;
+
+    let part_length: u64 = headers
+        .get("x-part-length")
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, Json(json!({"error": "Missing x-part-length"}))))?;
+
+    let session = {
+        let sessions = service.sessions.read().await;
+        sessions.get(&transfer_id).cloned().ok_or_else(|| {
+            (StatusCode::UNAUTHORIZED, Json(json!({"error": "Invalid transfer session"})))
+        })?
+    };
+
+    if Utc::now().timestamp_millis() > session.expires_at {
+        return Err((StatusCode::UNAUTHORIZED, Json(json!({"error": "Session expired"}))));
+    }
+    if presented_token.is_empty() || presented_token != session.token {
+        return Err((StatusCode::FORBIDDEN, Json(json!({"error": "Invalid token"}))));
+    }
+
+    let temp_file_path = service.downloads_dir.join(format!("{}.part", sanitize_filename(&session.file_name)));
+    let temp_file = {
+        use tokio::io::AsyncSeekExt;
+        let mut f = tokio::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open(&temp_file_path)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("Open part file error: {}", e)}))))?;
+        if session.file_size > 0 && part_index == 0 {
+            let _ = f.set_len(session.file_size).await;
+        }
+        f.seek(std::io::SeekFrom::Start(part_offset))
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("Seek part error: {}", e)}))))?;
+        f
+    };
+
+    let encryption_mode = headers.get("x-encryption").and_then(|h| h.to_str().ok()).unwrap_or("none");
+    let is_aead = encryption_mode == "aead-aes256-gcm" && session.session_key != [0u8; 32];
+    let session_key = session.session_key;
+
+    let mut writer = tokio::io::BufWriter::with_capacity(4 * 1024 * 1024, temp_file);
+    let mut stream = body.into_data_stream();
+    let mut stream_buf = BytesMut::with_capacity(8 * 1024 * 1024);
+    let mut part_written = 0u64;
+    let mut chunk_index = 0u64;
+    let mut last_emit = Instant::now();
+
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(|e| {
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("Part {} stream read error: {}", part_index, e)})))
+        })?;
+
+        if !is_aead {
+            writer.write_all(&chunk).await.map_err(|e| {
+                (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("Part {} write error: {}", part_index, e)})))
+            })?;
+            let len = chunk.len() as u64;
+            part_written += len;
+            session.part_bytes_received.fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            stream_buf.extend_from_slice(&chunk);
+            while stream_buf.len() >= 16 {
+                let payload_len = u32::from_be_bytes([stream_buf[0], stream_buf[1], stream_buf[2], stream_buf[3]]) as usize;
+                if payload_len < 16 || payload_len > (8 * 1024 * 1024 + 16) {
+                    return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "Invalid chunk length"}))));
+                }
+                let total_frame_len = 4 + 12 + payload_len;
+                if stream_buf.len() < total_frame_len { break; }
+                let frame = stream_buf.split_to(total_frame_len);
+                let mut nonce = [0u8; 12];
+                nonce.copy_from_slice(&frame[4..16]);
+                let aad = format!("{}:p{}:{}", session.transfer_id, part_index, chunk_index);
+                let plaintext = crate::crypto::decrypt_chunk(&session_key, &nonce, aad.as_bytes(), &frame[16..total_frame_len])
+                    .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"error": format!("Part {} AEAD error: {}", part_index, e)}))))?;
+
+                writer.write_all(&plaintext).await.map_err(|e| {
+                    (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("Part {} write error: {}", part_index, e)})))
+                })?;
+                let len = plaintext.len() as u64;
+                part_written += len;
+                chunk_index += 1;
+                session.part_bytes_received.fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+
+        if part_index == 0 && last_emit.elapsed().as_millis() >= 150 {
+            last_emit = Instant::now();
+            let total_rx = session.part_bytes_received.load(std::sync::atomic::Ordering::Relaxed).min(session.file_size);
+            let pct = if session.file_size > 0 { (total_rx as f64 / session.file_size as f64) * 100.0 } else { 100.0 };
+            service.emit_progress(TransferProgressPayload {
+                transfer_id: session.transfer_id.clone(),
+                file_name: session.file_name.clone(),
+                file_size: session.file_size,
+                bytes_transferred: total_rx,
+                progress_percent: pct.min(99.9),
+                speed_mbps: 0.0,
+                eta_seconds: 0,
+                is_incoming: true,
+                status: "transferring".to_string(),
+                peer_name: session.sender_name.clone(),
+                error: None,
+                file_path: None,
+                sas_code: None,
+                is_first_contact: None,
+            }).await;
+        }
+    }
+
+    writer.flush().await.map_err(|e| {
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("Part {} flush error: {}", part_index, e)})))
+    })?;
+
+    if part_written != part_length {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({
+            "error": format!("Part {} byte count mismatch: expected {}, got {}", part_index, part_length, part_written)
+        }))));
+    }
+
+    Ok(Json(json!({ "ok": true, "partIndex": part_index, "bytesWritten": part_written })))
+}
+
+async fn handle_finalize_upload(
+    State(service): State<TransferService>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let transfer_id = headers
+        .get("x-transfer-id")
+        .and_then(|h| h.to_str().ok())
+        .map(|s| s.to_string())
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, Json(json!({"error": "Missing x-transfer-id"}))))?;
+
+    let presented_token = headers
+        .get("authorization")
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+        .or_else(|| headers.get("x-token").and_then(|h| h.to_str().ok()))
+        .unwrap_or("")
+        .to_string();
+
+    let sender_sha = headers
+        .get("x-sha256")
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+
+    let session = {
+        let mut sessions = service.sessions.write().await;
+        let s = sessions.get_mut(&transfer_id).ok_or_else(|| {
+            (StatusCode::UNAUTHORIZED, Json(json!({"error": "Invalid transfer session"})))
+        })?;
+        if presented_token.is_empty() || presented_token != s.token || s.is_consumed {
+            return Err((StatusCode::FORBIDDEN, Json(json!({"error": "Invalid or consumed token"}))));
+        }
+        s.is_consumed = true;
+        s.clone()
+    };
+
+    let temp_file_path = service.downloads_dir.join(format!("{}.part", sanitize_filename(&session.file_name)));
+    let hash_path = temp_file_path.clone();
+    let calculated_hash = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let mut f = File::open(&hash_path).map_err(|e| e.to_string())?;
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 8 * 1024 * 1024];
+        loop {
+            let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 { break; }
+            hasher.update(&buf[..n]);
+        }
+        Ok(hex::encode(hasher.finalize()))
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("Hash join error: {}", e)}))))?
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("Hash read error: {}", e)}))))?;
+
+    let expected_to_check = if !session.sha256_expected.is_empty() {
+        session.sha256_expected.as_str()
+    } else {
+        sender_sha.as_str()
+    };
+
+    if !expected_to_check.is_empty() && !calculated_hash.eq_ignore_ascii_case(expected_to_check) {
+        let _ = tokio::fs::remove_file(&temp_file_path).await;
+        service.sessions.write().await.remove(&transfer_id);
+        return Err((StatusCode::UNPROCESSABLE_ENTITY, Json(json!({
+            "error": "SHA-256 verification failed on finalized parallel file",
+            "expected": expected_to_check,
+            "calculated": calculated_hash
+        }))));
+    }
+
+    let final_dest = resolve_unique_destination(&service.downloads_dir, &session.file_name);
+    tokio::fs::rename(&temp_file_path, &final_dest).await.map_err(|e| {
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("Rename error: {}", e)})))
+    })?;
+
+    if session.is_first_contact {
+        let _ = service.identity.mark_peer_trusted(&session.sender_id, &session.sender_identity_pub_hex).await;
+    }
+    service.sessions.write().await.remove(&transfer_id);
+
+    service.emit_progress(TransferProgressPayload {
+        transfer_id: session.transfer_id.clone(),
+        file_name: session.file_name.clone(),
+        file_size: session.file_size,
+        bytes_transferred: session.file_size,
+        progress_percent: 100.0,
+        speed_mbps: 0.0,
+        eta_seconds: 0,
+        is_incoming: true,
+        status: "completed".to_string(),
+        peer_name: session.sender_name.clone(),
+        error: None,
+        file_path: Some(final_dest.to_string_lossy().to_string()),
+        sas_code: None,
+        is_first_contact: None,
+    }).await;
 
     Ok(Json(json!({
         "success": true,

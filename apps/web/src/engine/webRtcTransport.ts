@@ -288,7 +288,7 @@ export class WebRtcTransport implements P2PTransport {
   private setupDataChannel(dc: RTCDataChannel): void {
     dc.binaryType = 'arraybuffer';
     // Threshold for backpressure: 256 KB
-    dc.bufferedAmountLowThreshold = 256 * 1024;
+    dc.bufferedAmountLowThreshold = 2 * 1024 * 1024;
 
     dc.onopen = async () => {
       console.log('[WebRTC] RTCDataChannel OPEN');
@@ -408,7 +408,7 @@ export class WebRtcTransport implements P2PTransport {
     }
 
     // High watermark: 1 MB on optimal channel
-    if (bestChannel.bufferedAmount > 1024 * 1024) {
+    if (bestChannel.bufferedAmount > 8 * 1024 * 1024) {
       if (!this.bufferedAmountDrainPromise) {
         this.bufferedAmountDrainPromise = new Promise((resolve) => {
           this.bufferedAmountDrainResolver = resolve;

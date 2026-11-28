@@ -145,6 +145,8 @@ pub struct PrepareUploadResponse {
     pub resume_offset: Option<u64>,
     #[serde(default)]
     pub resume_chunk_index: Option<u64>,
+    #[serde(default)]
+    pub parallel_streams: Option<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
